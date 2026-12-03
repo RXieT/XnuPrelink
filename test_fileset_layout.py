@@ -153,5 +153,76 @@ class TextPlacementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'No room'):
             layout.hole('__PRELINK_TEXT', layout.used('__TEXT'))
 
+
+class DataPlacementTests(unittest.TestCase):
+    """Native __DATA fits at its root slot, trims tail padding, moves into a __DATA hole, or allocates __DATA_NATIVE."""
+    def _run_layout(self, data_size, data_used, kext_segs):
+        import sys
+        base = 0x100000
+        native_segs = [
+            {'name': '__TEXT', 'va': 0x7004000, 'size': 0x4000, 'fileoff': 0, 'filesize': 0x4000},
+            {'name': '__TEXT_EXEC', 'va': 0x7008000, 'size': 0x4000, 'fileoff': 0x4000, 'filesize': 0x4000},
+            {'name': '__KLD', 'va': 0x700c000, 'size': 0x4000, 'fileoff': 0x8000, 'filesize': 0x4000},
+            {'name': '__LAST', 'va': 0x7010000, 'size': 0, 'fileoff': 0xc000, 'filesize': 0},
+            {'name': '__DATA_CONST', 'va': 0x7010000, 'size': 0x4000, 'fileoff': 0xc000, 'filesize': 0x4000},
+            {'name': '__LASTDATA_CONST', 'va': 0x7014000, 'size': 0, 'fileoff': 0x10000, 'filesize': 0},
+            {'name': '__DATA', 'va': 0x7014000, 'size': data_size, 'fileoff': 0x10000, 'filesize': data_used},
+            {'name': '__LINKINFO', 'va': 0x7020000, 'size': 0x4000, 'fileoff': 0x20000, 'filesize': 0x4000},
+            {'name': '__LINKEDIT', 'va': 0x7024000, 'size': 0x4000, 'fileoff': 0x24000, 'filesize': 0x4000},
+            {'name': '__KLDDATA', 'va': 0x7028000, 'size': 0x4000, 'fileoff': 0x28000, 'filesize': 0x4000},
+            {'name': '__BOOTDATA', 'va': 0x702c000, 'size': 0x4000, 'fileoff': 0x2c000, 'filesize': 0x4000},
+        ]
+        root_segments = [
+            {'name': '__PRELINK_TEXT', 'va': 0x100000, 'size': 0x20000, 'fileoff': 0, 'filesize': 0x20000},
+            {'name': '__DATA_CONST', 'va': 0x120000, 'size': 0x20000, 'fileoff': 0x20000, 'filesize': 0x20000},
+            {'name': '__TEXT_EXEC', 'va': 0x140000, 'size': 0x20000, 'fileoff': 0x40000, 'filesize': 0x20000},
+            {'name': '__DATA', 'va': 0x160000, 'size': 0x40000, 'fileoff': 0x60000, 'filesize': 0x40000},
+            {'name': '__LINKEDIT', 'va': 0x1a0000, 'size': 0x4000, 'fileoff': 0xa0000, 'filesize': 0x4000},
+            {'name': '__PRELINK_INFO', 'va': 0x1a4000, 'size': 0x4000, 'fileoff': 0xa4000, 'filesize': 0x4000},
+        ]
+        # Default retained constant inside __DATA_CONST (required by validate()).
+        all_kext_segs = [{'name': '__DATA_CONST', 'va': 0x130000, 'size': 0x4000, 'filesize': 0x4000}] + kext_segs
+        cache = SimpleNamespace(
+            base=base, data=bytes(0xa8000), segments=root_segments,
+            entries={'com.apple.kext.test': (0, 0)}, fixups=lambda: [],
+        )
+        native = SimpleNamespace(
+            base=0x7004000, segments=native_segs,
+            sections=[{'segment': '__TEXT', 'name': '__text', 'va': 0x7004000, 'size': 0x1000},
+                      {'segment': '__DATA', 'name': '__data', 'va': 0x7014000, 'size': data_used}],
+            fixups=lambda: [], function_starts=lambda: [],
+        )
+        old_mod = sys.modules.get('kc_image')
+        sys.modules['kc_image'] = SimpleNamespace(Image=lambda data, offset: SimpleNamespace(segments=all_kext_segs))
+        try:
+            return Layout(cache, native, None)
+        finally:
+            if old_mod is not None:
+                sys.modules['kc_image'] = old_mod
+
+    def test_tier1_fits_at_root_data_va(self):
+        layout = self._run_layout(0x8000, 0x7000, [{'name': '__DATA', 'va': 0x168000, 'size': 0x4000, 'filesize': 0x4000}])
+        self.assertEqual(layout.placements['__DATA'], 0x160000)
+        self.assertEqual(layout.span('__DATA'), 0x8000)
+        self.assertNotIn('__DATA_NATIVE', layout.roots)
+
+    def test_tier2_trims_tail_padding_in_4k_pages(self):
+        layout = self._run_layout(0x8000, 0x5100, [{'name': '__DATA', 'va': 0x166000, 'size': 0x4000, 'filesize': 0x4000}])
+        self.assertEqual(layout.placements['__DATA'], 0x160000)
+        self.assertEqual(layout.span('__DATA'), 0x6000)
+        self.assertNotIn('__DATA_NATIVE', layout.roots)
+
+    def test_tier3_moves_to_free_hole_in_root_data(self):
+        layout = self._run_layout(0x8000, 0x7100, [{'name': '__DATA', 'va': 0x160000, 'size': 0x4000, 'filesize': 0x4000}])
+        self.assertEqual(layout.placements['__DATA'], 0x164000)
+        self.assertEqual(layout.span('__DATA'), 0x8000)
+        self.assertNotIn('__DATA_NATIVE', layout.roots)
+
+    def test_tier4_allocates_data_native_when_no_hole_fits(self):
+        layout = self._run_layout(0x8000, 0x7100, [{'name': '__DATA', 'va': 0x160000, 'size': 0x3c000, 'filesize': 0x3c000}])
+        self.assertIn('__DATA_NATIVE', layout.roots)
+        self.assertEqual(layout.placements['__DATA'], layout.roots['__DATA_NATIVE']['va'])
+        self.assertEqual(layout.span('__DATA'), 0x8000)
+
 if __name__ == '__main__':
     unittest.main()

@@ -115,7 +115,29 @@ class Layout:
             raise ValueError('Native code would collide with collection data')
         self.roots.pop('__TEXT_BOOT_EXEC', None)
         code['size'] = code['filesize'] = code_end - code['va']
-        self.reserve('__DATA', self.roots['__DATA']['va'])
+        data_va = self.roots['__DATA']['va']
+        data_segment = self.segment('__DATA')
+        data_size = data_segment['size']
+        data_used = self.used('__DATA')
+        data_room = self.room('__DATA', data_va)
+        if data_size <= data_room:
+            self.reserve('__DATA', data_va)
+        elif data_used <= min(data_size, data_room // 0x1000 * 0x1000):
+            self.reserve('__DATA', data_va)
+            self.mapped['__DATA'] = min(data_size, data_room // 0x1000 * 0x1000)
+        else:
+            hole_va = None
+            try:
+                hole_va = self.hole('__DATA', data_used)
+            except ValueError:
+                hole_va = None
+            if hole_va is not None:
+                hole_room = self.room('__DATA', hole_va)
+                hole_mapped = min(data_size, hole_room // 0x1000 * 0x1000)
+                if data_used <= hole_mapped:
+                    self.reserve('__DATA', hole_va)
+                    if hole_mapped < data_size:
+                        self.mapped['__DATA'] = hole_mapped
         link = self.roots['__LINKEDIT']
         for name in ('__LINKINFO', '__LINKEDIT'):
             self.reserve(name, self.allocate(self.segment(name)['size']))
@@ -130,6 +152,13 @@ class Layout:
         info = self.roots['__PRELINK_INFO']
         info['va'] = self.allocate(info['size'])
         info['fileoff'] = info['va'] - cache.base
+        if '__DATA' not in self.placements:
+            address = self.allocate(data_size)
+            self.reserve('__DATA', address)
+            self.roots['__DATA_NATIVE'] = dict(
+                data_segment, name='__DATA_NATIVE', source_name='__DATA',
+                va=address, fileoff=address - cache.base, filesize=data_size,
+            )
         for name in ('__KLDDATA', '__BOOTDATA'):
             segment = self.segment(name)
             address = self.allocate(segment['size'])
@@ -231,7 +260,11 @@ class Layout:
             if begin % PAGE:
                 raise ValueError('Unaligned native segment')
             if any(begin < e and b < end for b, e in self.occupied + placed):
-                raise ValueError(f'Native {segment["name"]} overlaps a retained segment')
+                hit_b, hit_e = next((b, e) for b, e in self.occupied + placed if begin < e and b < end)
+                raise ValueError(
+                    f'Native {segment["name"]} overlaps a retained segment '
+                    f'({begin:#x}..{end:#x} vs {hit_b:#x}..{hit_e:#x})'
+                )
             if not any(s['va'] <= begin and end <= s['va'] + s['size'] for s in self.roots.values()):
                 raise ValueError(f'Native {segment["name"]} is outside collection mappings')
             placed.append((begin, end))
